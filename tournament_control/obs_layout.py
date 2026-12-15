@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 from collections.abc import Callable
+from pathlib import Path
+
+from .detector_service import _BoundedDiagnosticLog
 
 from .events import AppEvent, EventBus
 from .models import AppSettings
@@ -153,22 +157,21 @@ def _source_occurrences(sources: dict[str, str]) -> dict[str, int]:
     return occurrences
 
 
-def _resolve_item_id(
-    records: list[dict], source_name: str, transform: dict, occurrence: int
-) -> int | None:
-    saved_id = transform.get(SCENE_ITEM_ID_FIELD)
-    if isinstance(saved_id, int):
-        for item in records:
-            if item["sceneItemId"] == saved_id and item["sourceName"] == source_name:
-                return saved_id
-
-    saved_occurrence = transform.get(SOURCE_OCCURRENCE_FIELD, occurrence)
-    if not isinstance(saved_occurrence, int) or saved_occurrence < 0:
-        saved_occurrence = occurrence
-    matches = _matching_records(records, source_name)
-    if saved_occurrence < len(matches):
-        return matches[saved_occurrence]["sceneItemId"]
-    return None
+def _resolve_saved_item(records, name, saved):
+    saved_name = saved.get('_sourceName', name)
+    if saved_name != name:
+        raise ValueError(f'ソース名が保存時から変更されています: {saved_name} → {name}。レイアウトを再保存してください。')
+    matches = _matching_records(records, name)
+    saved_id = saved.get('_sceneItemId')
+    for item in matches:
+        if item['sceneItemId'] == saved_id:
+            return item['sceneItemId']
+    # Layer order is not an identity: never guess between duplicate names.
+    if len(matches) == 1:
+        return matches[0]['sceneItemId']
+    if not matches:
+        raise ValueError(f'OBSソースが見つかりません: {name}。対象シーンとソース名を確認してください。')
+    raise ValueError(f'同名ソース「{name}」をIDで識別できません。レイアウトを再保存してください。')
 
 
 def _video_canvas_size(client: object) -> tuple[float, float]:
@@ -264,123 +267,202 @@ def layout_preview_entries(layout: dict[str, dict]) -> list[dict]:
                 "enabled": bool(transform.get(SCENE_ITEM_ENABLED_FIELD, True)),
             }
         )
-    # OBS index 0 is visually uppermost; paint it last so overlaps match OBS.
-    return sorted(entries, key=lambda entry: entry["layer"], reverse=True)
+    # Paint the bottom items first so upper layers cover them.
+    return sorted(entries, key=lambda entry: entry["layer"])
 
 
-def capture_scene_layout(
-    connection: dict,
-    scene_name: str,
-    sources: dict[str, str],
-    *,
-    client_factory: Callable[[dict], object] = _client,
-) -> dict[str, dict]:
+def capture_scene_layout(connection, scene_name, sources, *, client_factory=_client):
     scene_name = scene_name.strip()
-    if not scene_name:
-        raise ValueError("対象シーンまたはグループ名を入力してください。")
-    if not sources:
-        raise ValueError("少なくとも1つの対象ソース名を入力してください。")
-    client = client_factory(connection)
-    try:
-        layout = {}
-        records = _scene_item_records(client, scene_name)
-        canvas_width, canvas_height = _video_canvas_size(client)
-        occurrences = _source_occurrences(sources)
-        for key, source_name in sources.items():
-            occurrence = occurrences[key]
-            matches = _matching_records(records, source_name)
-            if occurrence >= len(matches):
-                raise ValueError(
-                    f"OBS上のソース「{source_name}」は{occurrence + 1}個必要ですが、"
-                    f"{len(matches)}個しかありません。"
-                )
-            item = matches[occurrence]
-            item_id = item["sceneItemId"]
-            response = client.get_scene_item_transform(scene_name, item_id)
-            raw_transform = dict(response.scene_item_transform)
-            saved = sanitize_transform(raw_transform)
-            saved[SCENE_ITEM_ID_FIELD] = item_id
-            saved[SCENE_ITEM_INDEX_FIELD] = item["sceneItemIndex"]
-            saved[SOURCE_NAME_FIELD] = source_name
-            saved[SOURCE_OCCURRENCE_FIELD] = occurrence
-            saved[SOURCE_WIDTH_FIELD] = _positive_number(
-                raw_transform.get("sourceWidth"), canvas_width
-            )
-            saved[SOURCE_HEIGHT_FIELD] = _positive_number(
-                raw_transform.get("sourceHeight"), canvas_height
-            )
-            saved[CANVAS_WIDTH_FIELD] = canvas_width
-            saved[CANVAS_HEIGHT_FIELD] = canvas_height
-            saved[SCENE_ITEM_ENABLED_FIELD] = item["sceneItemEnabled"]
-            layout[key] = saved
-        return layout
-    finally:
-        disconnect = getattr(client, "disconnect", None)
-        if disconnect:
-            disconnect()
-
-
-def apply_scene_layout(
-    connection: dict,
-    scene_name: str,
-    sources: dict[str, str],
-    layout: dict[str, dict],
-    *,
-    client_factory: Callable[[dict], object] = _client,
-    client: object | None = None,
-) -> int:
-    scene_name = scene_name.strip()
-    if not scene_name:
-        raise ValueError("対象シーンまたはグループ名を入力してください。")
-    if not layout:
-        raise ValueError("このレイアウトはまだ保存されていません。")
-    owns_client = client is None
-    client = client or client_factory(connection)
-    applied = 0
-    try:
-        records = _scene_item_records(client, scene_name)
-        occurrences = _source_occurrences(sources)
-        restored_items = []
-        for key, transform in layout.items():
-            source_name = sources.get(key, "").strip()
-            if not source_name or not isinstance(transform, dict):
-                continue
-            item_id = _resolve_item_id(
-                records,
-                source_name,
-                transform,
-                occurrences.get(key, 0),
-            )
-            if item_id is None:
-                continue
-            client.set_scene_item_transform(
-                scene_name,
-                item_id,
-                sanitize_transform(transform),
-            )
-            applied += 1
-            item_index = transform.get(SCENE_ITEM_INDEX_FIELD)
-            if isinstance(item_index, int) and item_index >= 0:
-                restored_items.append((item_index, item_id))
-
-        # Moving one item changes the indices of neighboring items. Restoring
-        # from the bottom upwards produces the saved ordering deterministically.
-        max_index = max(0, len(records) - 1)
-        for item_index, item_id in sorted(restored_items):
-            client.set_scene_item_index(
-                scene_name,
-                item_id,
-                min(item_index, max_index),
-            )
-    finally:
-        if owns_client:
-            disconnect = getattr(client, "disconnect", None)
+    if not scene_name or not sources:
+        raise ValueError('対象シーンと少なくとも1つの対象ソース名を入力してください。')
+    with _layout_io_lock:
+        client = client_factory(connection)
+        try:
+            records = _ordered_records(client, scene_name)
+            canvas_w, canvas_h = _video_canvas_size(client)
+            occurrences = _source_occurrences(sources)
+            layout = {}
+            for key, name in sources.items():
+                matches = _matching_records(records, name)
+                occurrence = occurrences[key]
+                if occurrence >= len(matches):
+                    raise ValueError(f'OBS上のソース「{name}」が不足しています（必要数: {occurrence + 1}）。')
+                item = matches[occurrence]
+                raw = dict(client.get_scene_item_transform(scene_name, item['sceneItemId']).scene_item_transform)
+                saved = sanitize_transform(raw)
+                saved.update(_sceneItemId=item['sceneItemId'],
+                             _sceneItemIndex=item['sceneItemIndex'],
+                             _sourceName=name, _sourceOccurrence=occurrence,
+                             _sourceWidth=_positive_number(raw.get('sourceWidth'), canvas_w),
+                             _sourceHeight=_positive_number(raw.get('sourceHeight'), canvas_h),
+                             _canvasWidth=canvas_w, _canvasHeight=canvas_h,
+                             _sceneItemEnabled=item['sceneItemEnabled'],
+                             _sceneName=scene_name)
+                layout[key] = saved
+            # Store every scene item, including scoreboard and transition.
+            next(iter(layout.values()))['_sceneOrder'] = [
+                {'_sceneItemId': r['sceneItemId'], '_sourceName': r['sourceName'],
+                 '_sceneItemIndex': r['sceneItemIndex']} for r in records]
+            return layout
+        finally:
+            disconnect = getattr(client, 'disconnect', None)
             if disconnect:
                 disconnect()
-    if applied == 0:
-        raise ValueError("適用できるソース配置がありません。")
-    return applied
 
+
+def apply_scene_layout(connection, scene_name, sources, layout, *, client_factory=_client, client=None):
+    scene_name = scene_name.strip()
+    if not scene_name or not layout:
+        raise ValueError('対象シーンと保存済みレイアウトが必要です。')
+    owns_client = client is None
+    with _layout_io_lock:
+        client = client if client is not None else client_factory(connection)
+        try:
+            records = _ordered_records(client, scene_name)
+            plan, used = [], set()
+            order_snapshot = None
+            if set(sources) != set(layout):
+                raise ValueError('保存時と対象ソースの構成が異なります。レイアウトを再保存してください。')
+            for key, saved in layout.items():
+                if not isinstance(saved, dict):
+                    raise ValueError('保存レイアウトの形式が不正です。再保存してください。')
+                if saved.get('_sceneName', scene_name) != scene_name:
+                    raise ValueError('保存時と対象シーンが異なります。レイアウトを再保存してください。')
+                name = str(sources.get(key, '')).strip()
+                if not name:
+                    raise ValueError(f'対象ソースの設定がありません: {key}')
+                item_id = _resolve_saved_item(records, name, saved)
+                if item_id in used:
+                    raise ValueError('複数の役割が同じシーンアイテムを参照しています。再保存してください。')
+                used.add(item_id)
+                plan.append((item_id, saved))
+                if '_sceneOrder' in saved:
+                    order_snapshot = saved['_sceneOrder']
+            if not plan:
+                raise ValueError('適用できるソース配置がありません。')
+            current = [r['sceneItemId'] for r in records]
+            if order_snapshot is not None:
+                if not isinstance(order_snapshot, list) or not order_snapshot:
+                    raise ValueError('保存されたソース順序の形式が不正です。')
+                saved_ids = [_resolve_saved_item(records, r['_sourceName'], r) for r in order_snapshot]
+                if len(set(saved_ids)) != len(saved_ids):
+                    raise ValueError('保存されたソース順序に重複があります。再保存してください。')
+                # Keep sources added since capture in their current slots.
+                known = set(saved_ids)
+                ordered = iter(saved_ids)
+                desired = [next(ordered) if i in known else i for i in current]
+            else:
+                # Legacy profiles: construct the complete permutation first,
+                # rather than moving only three items and displacing others.
+                desired = [None] * len(current)
+                slotted = set()
+                for item_id, saved in plan:
+                    index = saved.get('_sceneItemIndex')
+                    if isinstance(index, int) and index >= 0:
+                        index = min(index, len(current) - 1)
+                        if desired[index] is not None:
+                            raise ValueError('保存されたソース順序が競合しています。再保存してください。')
+                        desired[index] = item_id
+                        slotted.add(item_id)
+                remaining = iter(i for i in current if i not in slotted)
+                desired = [next(remaining) if i is None else i for i in desired]
+            # All identities and ordering are validated before the first write.
+            changes = []
+            for item_id, saved in plan:
+                actual = dict(client.get_scene_item_transform(scene_name, item_id).scene_item_transform)
+                changes.append((item_id, _transform_changes(actual, sanitize_transform(saved))))
+            _overlay_orders.pop(_scene_key(connection, scene_name), None)
+            for item_id, delta in changes:
+                if delta:
+                    client.set_scene_item_transform(scene_name, item_id, delta)
+            _restore_order(client, scene_name, desired)
+            return len(plan)
+        finally:
+            if owns_client:
+                disconnect = getattr(client, 'disconnect', None)
+                if disconnect:
+                    disconnect()
+
+
+def _ordered_records(client, scene):
+    return sorted(_scene_item_records(client, scene),
+                  key=lambda r: (r['sceneItemIndex'] is None,
+                                 r['sceneItemIndex'] or 0, r['sceneItemId']))
+
+
+def _restore_order(client, scene, desired):
+    current = [r['sceneItemId'] for r in _ordered_records(client, scene)]
+    if current == desired:
+        return
+    if set(current) != set(desired):
+        raise RuntimeError('OBSのソース構成が適用中に変更されました。再試行してください。')
+    for index, item_id in enumerate(desired):
+        if current[index] == item_id:
+            continue
+        client.set_scene_item_index(scene, item_id, index)
+        current.remove(item_id)
+        current.insert(index, item_id)
+    actual = [r['sceneItemId'] for r in _ordered_records(client, scene)]
+    if actual != desired:
+        raise RuntimeError('OBSのソース順序が適用中に変更されました。再試行してください。')
+
+
+def _transform_changes(current, desired):
+    changes = {}
+    for key, value in desired.items():
+        actual = current.get(key)
+        if isinstance(value, (int, float)) and isinstance(actual, (int, float)):
+            equal = math.isclose(value, actual, rel_tol=1e-6, abs_tol=1e-4)
+        else:
+            equal = actual == value
+        if not equal:
+            changes[key] = value
+    return changes
+
+
+def _scene_key(connection, scene):
+    return (connection.get('host', 'localhost'), connection.get('port', 4455), scene)
+
+
+def _restore_transition_layers():
+    with _layout_io_lock:
+        if _active_transitions:
+            return
+        pending = list(_overlay_orders.items())
+        _overlay_orders.clear()
+        for _, (connection, scene, before, after, log) in pending:
+            client = None
+            try:
+                client = _client(connection)
+                current = [r['sceneItemId'] for r in _ordered_records(client, scene)]
+                if current == after:
+                    _restore_order(client, scene, before)
+            except Exception as exc:
+                log(f'トランジション終了後のソース順序の復元に失敗しました: {exc}')
+            finally:
+                if client is not None:
+                    try:
+                        client.disconnect()
+                    except Exception:
+                        pass
+
+
+_layout_io_lock = threading.RLock()
+_active_transitions = {}
+_overlay_orders = {}
+
+def _layout_trace(self, kind, **fields):
+    try:
+        path = getattr(self.state_store, 'path', None)
+        if path is None:
+            return
+        if not hasattr(self, '_layout_diagnostic_log'):
+            self._layout_diagnostic_log = _BoundedDiagnosticLog(Path(path).parent / 'logs/obs-layout-fix4.log')
+        self._layout_diagnostic_log.info(json.dumps(
+            {'time': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'kind': kind, **fields},
+            ensure_ascii=False))
+    except (OSError, ValueError, TypeError):
+        pass
 
 class ObsLayoutController:
     """Applies the latest requested OBS layout without accumulating stale work."""
@@ -393,7 +475,6 @@ class ObsLayoutController:
         self._transition_generation = 0
         self._closed = False
         self._obs_client = None
-        self._last_applied_signature: tuple | None = None
         self._log: Callable[[str], None] = lambda _line: None
         self._unsubscribe = event_bus.subscribe(self.handle)
         self._worker = threading.Thread(
@@ -417,12 +498,21 @@ class ObsLayoutController:
     def update_settings(self, settings: AppSettings) -> None:
         self.settings = settings
         self._cancel_pending_transition()
-        self._last_applied_signature = None
 
     def set_log_callback(self, callback: Callable[[str], None]) -> None:
         self._log = callback
 
     def handle(self, event: AppEvent) -> None:
+        if event.name in {'screen.vs', 'screen.game_set'}:
+            mode = self.state_store.read().get('mode')
+            enabled = self._enabled(self.settings)
+            _layout_trace(self, 'received', event=event.name, mode=mode, enabled=enabled)
+            if mode != 'automatic':
+                self._log(f'{event.name}を検出しましたが、手動固定中のため自動切り替えを停止しています。「自動切り替え」を選択してください。')
+                _layout_trace(self, 'skipped', event=event.name, reason='manual_mode')
+            elif not enabled:
+                self._log(f'{event.name}を検出しましたが、OBSレイアウト自動切り替えの設定が無効です。')
+                _layout_trace(self, 'skipped', event=event.name, reason='layout_disabled')
         if self.state_store.read().get("mode") != "automatic":
             return
         if event.name == "screen.vs":
@@ -489,80 +579,69 @@ class ObsLayoutController:
         """Apply immediately for the manual fallback controls."""
         self._schedule_apply(scene, 0.0, automatic=False)
 
-    def _worker_loop(self) -> None:
+    def _worker_loop(self):
         while True:
             with self._condition:
                 while not self._closed and self._pending_request is None:
                     self._condition.wait()
                 if self._closed:
                     return
-                request = self._pending_request
-                if request is None:
-                    continue
-                scene, settings, due_at, generation, automatic, transition_active = request
+                scene, settings, due_at, generation, automatic, transition_active = self._pending_request
                 remaining = due_at - time.monotonic()
                 if remaining > 0:
                     self._condition.wait(timeout=remaining)
                     continue
                 self._pending_request = None
-
-            if automatic and self.state_store.read().get("mode") != "automatic":
-                continue
-            if not self._enabled(settings):
-                continue
-            signature = self._layout_signature(scene, settings)
-            if automatic and signature == self._last_applied_signature:
-                self._log(
-                    f"OBS {self._scene_label(scene)}配置は適用済みのため切り替えを省略しました。"
-                )
-                continue
-
             started = time.monotonic()
-            self._log(
-                f"OBS {self._scene_label(scene)}配置の切り替えを開始します。"
-                f" (request={generation})"
-            )
             try:
-                count = self._apply(scene, settings)
-                if transition_active:
-                    self._keep_transition_on_top(settings)
-                self._last_applied_signature = signature
-                elapsed = time.monotonic() - started
-                self._log(
-                    f"OBS {self._scene_label(scene)}配置へ切り替えました"
-                    f"（{count}ソース / {elapsed:.2f}秒 / request={generation}）。"
-                )
+                with _layout_io_lock:
+                    with self._condition:
+                        if self._closed or generation != self._transition_generation:
+                            continue
+                    if automatic and self.state_store.read().get('mode') != 'automatic':
+                        _layout_trace(self, 'skipped', scene=scene, reason='mode_changed_to_manual')
+                        continue
+                    if not self._enabled(settings):
+                        _layout_trace(self, 'skipped', scene=scene, reason='layout_disabled')
+                        continue
+                    _layout_trace(self, 'applying', scene=scene, request=generation, automatic=automatic)
+                    self._log(f'OBS {self._scene_label(scene)}配置の切り替えを開始します。 (request={generation})')
+                    count = self._apply(scene, settings)
+                    if transition_active:
+                        self._keep_transition_on_top(settings)
+                    self._log(f'OBS {self._scene_label(scene)}配置へ切り替えました（{count}ソース / {time.monotonic()-started:.2f}秒 / request={generation}）。')
+                    _layout_trace(self, 'applied', scene=scene, request=generation, sources=count,
+                                  elapsed_ms=round((time.monotonic()-started)*1000, 2))
             except Exception as exc:
-                elapsed = time.monotonic() - started
-                self._log(
-                    f"OBSレイアウト切り替え失敗（{elapsed:.2f}秒 / "
-                    f"request={generation}）: {exc}"
-                )
+                self._log(f'OBSレイアウト切り替え失敗（{time.monotonic()-started:.2f}秒 / request={generation}）: {exc}')
+                _layout_trace(self, 'failed', scene=scene, request=generation, error=str(exc))
 
-    def _keep_transition_on_top(self, settings: AppSettings) -> None:
-        if self._obs_client is None:
-            return
-        source_name = str(settings.obs_transition_source_name).strip()
-        scene_name = str(settings.obs_layout_scene_name).strip()
-        if not source_name or not scene_name:
-            return
-        for item in _scene_items(self._obs_client, scene_name):
-            name = _item_value(item, "sourceName", "source_name")
-            item_id = _item_value(item, "sceneItemId", "scene_item_id")
-            if str(name) == source_name and item_id is not None:
-                self._obs_client.set_scene_item_index(scene_name, int(item_id), 0)
+    def _keep_transition_on_top(self, settings):
+        with _layout_io_lock:
+            if self._obs_client is None or not _active_transitions:
                 return
+            name = str(settings.obs_transition_source_name).strip()
+            scene = str(settings.obs_layout_scene_name).strip()
+            if not name or not scene:
+                return
+            records = _ordered_records(self._obs_client, scene)
+            matches = [r for r in records if r['sourceName'] == name]
+            if len(matches) != 1:
+                raise ValueError(f'トランジション「{name}」を一意に識別できません。')
+            item_id = matches[0]['sceneItemId']
+            before = [r['sceneItemId'] for r in records]
+            after = [i for i in before if i != item_id] + [item_id]
+            if before == after:
+                return
+            connection = obs_connection(settings)
+            key = _scene_key(connection, scene)
+            previous = _overlay_orders.get(key)
+            restore = previous[2] if previous and before == previous[3] else before
+            _overlay_orders[key] = (dict(connection), scene, restore, after, self._log)
+            # OBS uses bottom=0, top=item_count-1.
+            self._obs_client.set_scene_item_index(scene, item_id, len(records) - 1)
 
-    @staticmethod
-    def _layout_signature(scene: str, settings: AppSettings) -> tuple:
-        layout = (
-            settings.obs_between_game_layout
-            if scene == "between_game"
-            else settings.obs_in_game_layout
-        )
-        serialized = json.dumps(layout, ensure_ascii=False, sort_keys=True, default=str)
-        sources = tuple(sorted(layout_sources(settings).items()))
-        return scene, settings.obs_layout_scene_name, sources, serialized
+
 
     def _disconnect_client(self) -> None:
         client, self._obs_client = self._obs_client, None

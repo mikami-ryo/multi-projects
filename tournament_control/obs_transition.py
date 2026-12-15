@@ -4,6 +4,7 @@ import threading
 import time
 from collections.abc import Callable
 
+from . import obs_layout
 from .events import AppEvent, EventBus
 from .models import AppSettings
 
@@ -35,23 +36,28 @@ class TransitionStateStore:
             return self._snapshot()
 
     def start(self, label: str) -> int:
-        with self._condition:
-            self._transition_id += 1
-            self._revision += 1
-            self._active = True
-            self._label = label
-            self._acknowledged_id = 0
-            self._acknowledged_at = 0.0
-            self._condition.notify_all()
-            return self._transition_id
+        with obs_layout._layout_io_lock:
+            with self._condition:
+                self._transition_id += 1
+                self._revision += 1
+                self._active = True
+                self._label = label
+                self._acknowledged_id = 0
+                self._acknowledged_at = 0.0
+                self._condition.notify_all()
+                obs_layout._active_transitions[id(self)] = self._transition_id
+                return self._transition_id
 
     def finish(self, transition_id: int) -> None:
-        with self._condition:
-            if transition_id != self._transition_id or not self._active:
-                return
-            self._revision += 1
-            self._active = False
-            self._condition.notify_all()
+        with obs_layout._layout_io_lock:
+            with self._condition:
+                if transition_id != self._transition_id or not self._active:
+                    return
+                self._revision += 1
+                self._active = False
+                self._condition.notify_all()
+            obs_layout._active_transitions.pop(id(self), None)
+            obs_layout._restore_transition_layers()
 
     def acknowledge(self, transition_id: int) -> bool:
         with self._condition:

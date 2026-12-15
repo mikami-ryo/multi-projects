@@ -1465,7 +1465,7 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             QMessageBox.critical(self, "Scoreboard Server", f"Scoreboardサーバーを開始できません: {exc}")
 
-        self.setWindowTitle("Tournament Control")
+        self.setWindowTitle("Tournament Control — v0.5.7 fix4")
         screen = QApplication.primaryScreen()
         if screen:
             available = screen.availableGeometry()
@@ -1542,6 +1542,7 @@ class MainWindow(QMainWindow):
 
     def test_scoreboard_presentation(self, scene: str) -> None:
         """Switch the scoreboard immediately when testing a saved OBS layout."""
+        self.obs_layout._cancel_pending_transition()
         self.automation.cancel_pending_transition()
         self.scoreboard_state.set_presentation(scene=scene)
         self.streamcontrol_page.update_presentation_status()

@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import time
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,6 +18,10 @@ except ImportError as exc:
 
 _TEMPLATE_CACHE: dict[tuple[str, int, int], np.ndarray] = {}
 _MASK_TEMPLATE_CACHE: dict[str, np.ndarray] = {}
+
+_VS_MASK_DATA = 'c-rmSL1M!o3`9}g|I+F{ZETqNl1OT;ZSw-e7J`T;p7>{xFLAEyC}ZBl(YRS*u12Fr&@~AEXejdt;G1T0J9=i9%wvH!jbsi3uiMBh1Fl_J!+Y24{x7*~ATgiZ)mOJ=VnEy%u5TGQ(|z^6Z1Uxd56K+Mcu;0r<%@D3&C`Ht_g&wQEnT$Xy?F$<v{Ht5HEkq-g75Ar(cz0wr#`xN7N%ceE?4iPix1TB{#uVRKI!f9wryaoQ|XI7-%aY*R{fGw)1D4=Qs>iss*y+-cNV^d9f&Q=PxoyReV<qs!hw9*3iaJxS5>x}^%+UR?qyX#v)*9)oPycbRo%edi?Rqv`Ko~F^i2!`xj&HyG<@>5AXGHl^~FpFB4xz^pSSf3RP_{JL9U>F`~B^6qyyR4YM&1~grEXVA9oT#Tl>IAIcOh#+$6LCW)|CZZ<zXGfaMe3exfj>0ajklJdpFryDr)QYc+Jqr%c|Ec<i<n=gXsgZf=8q&6m%!+1pl<Z{hyY{#&`5^;x+PvOWQQT9MA;=|13xnERPdT?k1Jj7&GF_;_FN(~sS5_!b{lw8D04KH3*uJb9hk<%=m_)cWFdUo`pjGQ{`#qQz&_#S=M^;H(_4pT-VwLCv|#r>;@a0WQeFNngn~930@1cL30VTq##Qj{5rS@M5>986&a&w~Db?oU?IqobG#oPn-}x3SU-;'
+_VS_TEMPLATE = np.frombuffer(zlib.decompress(base64.b85decode(_VS_MASK_DATA)), dtype=np.uint8).reshape(110, 160)
+_VS_SCALED_MASKS = []
 
 
 @dataclass
@@ -67,6 +72,15 @@ def load_config(path: Path) -> dict:
     ):
         if key in payload:
             payload[key] = resolve_template_value(payload[key])
+    payload.setdefault('vs_shape_search_roi', [0.39, 0.36, 0.24, 0.30])
+    payload.setdefault('vs_shape_hsv_ranges', [[[0, 0, 175], [179, 100, 255]]])
+    payload.setdefault('vs_shape_min_score', 0.50)
+    payload.setdefault('vs_shape_min_iou', 0.58)
+    payload.setdefault('vs_shape_min_v_score', 0.20)
+    payload.setdefault('vs_shape_min_v_coverage', 0.85)
+    payload.setdefault('vs_shape_min_s_score', 0.60)
+    payload.setdefault('vs_shape_strong_score', 0.57)
+    payload.setdefault('vs_shape_strong_iou', 0.65)
     return payload
 
 
@@ -253,91 +267,72 @@ def compare_binary_masks(mask: np.ndarray, template_mask: np.ndarray) -> tuple[f
     return iou, correlation
 
 
-def analyze_vs_scene(
-    image: np.ndarray, config: dict
-) -> tuple[bool, dict[str, float], dict[str, tuple[int, int, int, int]]]:
-    """Require both a VS-like white shape and the red/blue battle backdrop."""
-    vs_ratio, vs_mask, vs_bounds = analyze_color_ratio(
-        image,
-        config.get("vs_text_roi", [0.45, 0.42, 0.12, 0.20]),
-        config.get("vs_text_hsv_ranges", [[[0, 0, 190], [179, 75, 255]]]),
-        int(config.get("vs_text_kernel_size", 3)),
-    )
-    vs_pixels = float(vs_mask.shape[0] * vs_mask.shape[1])
-    vs_contours, _ = cv2.findContours(vs_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    # The V and S are separate shapes in a sharp OBS source screenshot.  Use
-    # both letter contours instead of requiring one contour to contain the
-    # entire word; the latter only worked when scaling/JPEG blur joined them.
-    largest_letter_areas = sorted(
-        (cv2.contourArea(contour) for contour in vs_contours), reverse=True
-    )[:2]
-    vs_blob_ratio = (
-        sum(largest_letter_areas) / vs_pixels
-        if vs_pixels
-        else 0.0
-    )
-    non_zero = cv2.findNonZero(vs_mask)
-    if non_zero is None:
-        vs_shape_density = 0.0
-    else:
-        _, _, width, height = cv2.boundingRect(non_zero)
-        bounding_pixels = float(max(1, width * height))
-        vs_shape_density = float(cv2.countNonZero(vs_mask)) / bounding_pixels
+def _vs_templates():
+    if not _VS_SCALED_MASKS:
+        for step in range(13):
+            scale = 0.70 + step * 0.05
+            template = cv2.resize(_VS_TEMPLATE, (round(160 * scale), round(110 * scale)),
+                                  interpolation=cv2.INTER_NEAREST)
+            _VS_SCALED_MASKS.append((scale, template, template > 0, round(78 * scale)))
+    return _VS_SCALED_MASKS
 
-    red_ranges = config.get(
-        "vs_red_hsv_ranges",
-        [[[0, 70, 45], [14, 255, 255]], [[165, 70, 45], [179, 255, 255]]],
-    )
-    blue_ranges = config.get(
-        "vs_blue_hsv_ranges", [[[88, 55, 40], [138, 255, 255]]]
-    )
-    context_kernel = int(config.get("vs_context_kernel_size", 5))
-    left_roi = config.get("vs_left_context_roi", [0.24, 0.18, 0.20, 0.64])
-    right_roi = config.get("vs_right_context_roi", [0.56, 0.18, 0.20, 0.64])
-    left_red_ratio, _, left_bounds = analyze_color_ratio(
-        image, left_roi, red_ranges, context_kernel
-    )
-    left_blue_ratio, _, _ = analyze_color_ratio(
-        image, left_roi, blue_ranges, context_kernel
-    )
-    right_red_ratio, _, right_bounds = analyze_color_ratio(
-        image, right_roi, red_ranges, context_kernel
-    )
-    right_blue_ratio, _, _ = analyze_color_ratio(
-        image, right_roi, blue_ranges, context_kernel
-    )
 
-    dominance = float(config.get("vs_context_min_dominance", 1.10))
-    context_valid = (
-        left_red_ratio >= float(config.get("vs_left_red_min_ratio", 0.06))
-        and right_blue_ratio >= float(config.get("vs_right_blue_min_ratio", 0.06))
-        and left_red_ratio >= left_blue_ratio * dominance
-        and right_blue_ratio >= right_red_ratio * dominance
-    )
-    shape_valid = (
-        vs_ratio >= float(config.get("vs_text_min_ratio", 0.45))
-        and vs_ratio <= float(config.get("vs_text_max_ratio", 0.85))
-        and vs_blob_ratio >= float(config.get("vs_text_min_blob_ratio", 0.35))
-        and vs_blob_ratio <= float(config.get("vs_text_max_blob_ratio", 0.82))
-        and vs_shape_density <= float(config.get("vs_text_max_shape_density", 0.90))
-    )
-    metrics = {
-        "vs_text_ratio": vs_ratio,
-        "vs_text_blob_ratio": vs_blob_ratio,
-        "vs_text_shape_density": vs_shape_density,
-        "vs_left_red_ratio": left_red_ratio,
-        "vs_left_blue_ratio": left_blue_ratio,
-        "vs_right_red_ratio": right_red_ratio,
-        "vs_right_blue_ratio": right_blue_ratio,
-        "vs_shape_valid": 1.0 if shape_valid else 0.0,
-        "vs_context_valid": 1.0 if context_valid else 0.0,
-    }
-    bounds = {
-        "vs_text": vs_bounds,
-        "vs_left_context": left_bounds,
-        "vs_right_context": right_bounds,
-    }
-    return shape_valid and context_valid, metrics, bounds
+def _vs_correlation(image_mask, template):
+    value = float(cv2.matchTemplate(image_mask, template, cv2.TM_CCOEFF_NORMED)[0, 0])
+    return value if np.isfinite(value) else 0.0
+
+
+def analyze_vs_scene(image: np.ndarray, config: dict):
+    cropped, search_bounds = crop_normalized(image, config.get('vs_shape_search_roi', [0.39, 0.36, 0.24, 0.30]))
+    normalized = cv2.resize(cropped, (256, 180))
+    hsv = cv2.cvtColor(normalized, cv2.COLOR_BGR2HSV)
+    mask = build_hsv_mask(hsv, config.get('vs_shape_hsv_ranges', [[[0, 0, 175], [179, 100, 255]]]))
+    metrics = dict(vs_template_score=0.0, vs_template_iou=0.0, vs_v_score=0.0, vs_v_coverage=0.0,
+                   vs_s_score=0.0, vs_template_scale=0.0,
+                   vs_text_ratio=float(cv2.countNonZero(mask)) / mask.size,
+                   vs_shape_valid=0.0, vs_strong=False)
+    bounds = {'vs_text': search_bounds}
+    if metrics['vs_text_ratio'] < 0.05 or metrics['vs_text_ratio'] > 0.98:
+        return False, metrics, bounds
+    best = None
+    for scale, template, target, split in _vs_templates():
+        scores = cv2.matchTemplate(mask, template, cv2.TM_CCOEFF_NORMED)
+        _, score, _, (x, y) = cv2.minMaxLoc(scores)
+        if not np.isfinite(score):
+            continue
+        height, width = template.shape
+        candidate = mask[y:y + height, x:x + width]
+        foreground = candidate > 0
+        intersection = np.count_nonzero(foreground & target)
+        union = np.count_nonzero(foreground | target)
+        iou = float(intersection) / max(1, int(union))
+        v_score = _vs_correlation(candidate[:, :split], template[:, :split])
+        s_score = _vs_correlation(candidate[:, split:], template[:, split:])
+        v_target = target[:, :split]
+        v_coverage = float(np.count_nonzero(foreground[:, :split] & v_target)) / max(1, int(np.count_nonzero(v_target)))
+        valid = (score >= float(config.get('vs_shape_min_score', 0.50))
+                 and iou >= float(config.get('vs_shape_min_iou', 0.58))
+                 and v_score >= float(config.get('vs_shape_min_v_score', 0.20))
+                 and v_coverage >= float(config.get('vs_shape_min_v_coverage', 0.85))
+                 and s_score >= float(config.get('vs_shape_min_s_score', 0.60)))
+        rank = (bool(valid), score)
+        if best is None or rank > best[0]:
+            best = (rank, scale, x, y, width, height, float(score), iou, v_score, s_score, v_coverage)
+    if best is None:
+        return False, metrics, bounds
+    rank, scale, x, y, width, height, score, iou, v_score, s_score, v_coverage = best
+    detected = rank[0]
+    strong = (detected and score >= float(config.get('vs_shape_strong_score', 0.57))
+              and iou >= float(config.get('vs_shape_strong_iou', 0.65))
+              and s_score >= 0.65 and v_score >= 0.28)
+    metrics.update(vs_template_score=score, vs_template_iou=iou,
+                   vs_v_score=v_score, vs_v_coverage=v_coverage, vs_s_score=s_score, vs_template_scale=scale,
+                   vs_shape_valid=float(detected), vs_strong=bool(strong))
+    x1, y1, x2, y2 = search_bounds
+    sx, sy = (x2 - x1) / 256, (y2 - y1) / 180
+    bounds['vs_text'] = (round(x1 + x * sx), round(y1 + y * sy),
+                         round(x1 + (x + width) * sx), round(y1 + (y + height) * sy))
+    return bool(detected), metrics, bounds
 
 
 def detect_scene_flags(image: np.ndarray, config: dict) -> tuple[dict[str, bool], dict[str, float], dict[str, tuple[int, int, int, int]]]:
@@ -515,8 +510,6 @@ def render_debug_image(image: np.ndarray, result: DetectionResult, overlay_lines
         "results_left_digit": (0, 255, 0),
         "results_right_digit": (255, 128, 0),
         "vs_text": (255, 255, 255),
-        "vs_left_context": (0, 0, 255),
-        "vs_right_context": (255, 0, 0),
     }
     for key, bounds in result.scene_bounds.items():
         cv2.rectangle(debug, bounds[:2], bounds[2:], scene_box_colors.get(key, (255, 255, 255)), 2)
@@ -546,9 +539,10 @@ def render_debug_image(image: np.ndarray, result: DetectionResult, overlay_lines
             "vs="
             f"{result.is_vs} "
             f"text={result.scene_metrics['vs_text_ratio']:.3f} "
-            f"density={result.scene_metrics['vs_text_shape_density']:.3f} "
-            f"context=({result.scene_metrics['vs_left_red_ratio']:.3f},"
-            f"{result.scene_metrics['vs_right_blue_ratio']:.3f})"
+            f"shape={result.scene_metrics['vs_template_score']:.3f} "
+            f"IoU={result.scene_metrics['vs_template_iou']:.3f} "
+            f"V={result.scene_metrics['vs_v_score']:.3f} "
+            f"S={result.scene_metrics['vs_s_score']:.3f}"
         ),
         (
             "results="
