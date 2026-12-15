@@ -9,6 +9,7 @@ from unittest.mock import patch
 from tournament_control.automation import ScoreboardStateStore
 from tournament_control.events import AppEvent, EventBus
 from tournament_control.models import AppSettings
+from tournament_control.obs_transition import TransitionStateStore
 from tournament_control.obs_layout import (
     CANVAS_HEIGHT_FIELD,
     CANVAS_WIDTH_FIELD,
@@ -62,6 +63,11 @@ class FakeObsClient:
 
     def set_scene_item_index(self, scene_name, item_id, item_index):
         self.applied_indices.append((scene_name, item_id, item_index))
+        items = sorted(self.scene_items, key=lambda item: item["sceneItemIndex"])
+        moved = next(item for item in items if item["sceneItemId"] == item_id)
+        items.remove(moved)
+        items.insert(item_index, moved)
+        self.scene_items = [dict(item, sceneItemIndex=index) for index, item in enumerate(items)]
 
     def disconnect(self):
         self.disconnected = True
@@ -132,12 +138,21 @@ class ObsLayoutTests(unittest.TestCase):
             )
             controller = ObsLayoutController(bus, settings, state)
             client = FakeObsClient()
+            for item in client.scene_items:
+                item["sceneItemIndex"] += 1
             client.scene_items.append(
-                {"sourceName": "Aya Transition", "sceneItemId": 42, "sceneItemIndex": 4}
+                {"sourceName": "Aya Transition", "sceneItemId": 42, "sceneItemIndex": 0}
             )
             controller._obs_client = client
-            controller._keep_transition_on_top(settings)
-            self.assertIn(("Broadcast", 42, 0), client.applied_indices)
+            playback = TransitionStateStore()
+            transition_id = playback.start("test")
+            try:
+                controller._keep_transition_on_top(settings)
+                self.assertIn(("Broadcast", 42, 3), client.applied_indices)
+            finally:
+                with patch("tournament_control.obs_layout._client", return_value=client):
+                    playback.finish(transition_id)
+            self.assertEqual(client.scene_items[0]["sceneItemId"], 42)
             controller.close()
 
     def test_new_layout_transition_cancels_older_timer(self):
@@ -263,11 +278,8 @@ class ObsLayoutTests(unittest.TestCase):
             client_factory=lambda _connection: apply_client,
         )
         self.assertEqual(count, 3)
-        self.assertEqual([item[1] for item in apply_client.applied], [10, 11, 12])
-        self.assertEqual(
-            apply_client.applied_indices,
-            [("Broadcast", 10, 0), ("Broadcast", 11, 1), ("Broadcast", 12, 2)],
-        )
+        self.assertEqual(apply_client.applied, [])
+        self.assertEqual(apply_client.applied_indices, [])
         self.assertTrue(apply_client.disconnected)
 
     def test_duplicate_source_names_are_captured_and_applied_individually(self):
@@ -307,11 +319,8 @@ class ObsLayoutTests(unittest.TestCase):
         )
 
         self.assertEqual(count, 3)
-        self.assertEqual([item[1] for item in apply_client.applied], [10, 21, 22])
-        self.assertEqual(
-            apply_client.applied_indices,
-            [("Broadcast", 10, 0), ("Broadcast", 21, 3), ("Broadcast", 22, 5)],
-        )
+        self.assertEqual(apply_client.applied, [])
+        self.assertEqual(apply_client.applied_indices, [])
 
     def test_preview_entries_normalize_size_position_and_layer_order(self):
         layout = {
@@ -342,15 +351,15 @@ class ObsLayoutTests(unittest.TestCase):
         }
 
         entries = layout_preview_entries(layout)
-        self.assertEqual([entry["key"] for entry in entries], ["player1", "game"])
-        game = entries[1]
+        self.assertEqual([entry["key"] for entry in entries], ["game", "player1"])
+        game = entries[0]
         self.assertEqual((game["x"], game["y"]), (0.0, 0.0))
         self.assertEqual((game["width"], game["height"]), (0.5, 0.5))
-        player = entries[0]
+        player = entries[1]
         self.assertEqual((player["x"], player["y"]), (0.25, 0.25))
         self.assertEqual((player["width"], player["height"]), (0.5, 0.5))
 
-    def test_apply_falls_back_to_duplicate_occurrence_when_ids_changed(self):
+    def test_apply_requires_recapture_for_duplicate_sources_when_ids_changed(self):
         client = FakeObsClient()
         client.scene_items = [
             {"sourceName": "Camera", "sceneItemId": 31, "sceneItemIndex": 0},
@@ -369,16 +378,16 @@ class ObsLayoutTests(unittest.TestCase):
             },
         }
 
-        count = apply_scene_layout(
-            {},
-            "Broadcast",
-            {"player1": "Camera", "player2": "Camera"},
-            layout,
-            client_factory=lambda _connection: client,
-        )
+        with self.assertRaisesRegex(ValueError, "再保存"):
+            apply_scene_layout(
+                {},
+                "Broadcast",
+                {"player1": "Camera", "player2": "Camera"},
+                layout,
+                client_factory=lambda _connection: client,
+            )
+        self.assertEqual(client.applied, [])
 
-        self.assertEqual(count, 2)
-        self.assertEqual([item[1] for item in client.applied], [31, 32])
 
     def test_apply_repairs_invalid_bounds_in_existing_saved_layout(self):
         client = FakeObsClient()

@@ -3,12 +3,35 @@ from __future__ import annotations
 import json
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
 from .events import AppEvent
 from .streamcontrol import ScoreLimitError
+
+
+class _BoundedDiagnosticLog:
+    """Use only modules already bundled in the original distribution."""
+    def __init__(self, path):
+        self.path = path
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+
+    def info(self, message):
+        try:
+            line = message + '\n'
+            if self.path.exists() and self.path.stat().st_size + len(line.encode('utf-8')) > 2 * 1024 * 1024:
+                previous = self.path.with_name(self.path.name + '.1')
+                oldest = self.path.with_name(self.path.name + '.2')
+                if previous.exists():
+                    previous.replace(oldest)
+                self.path.replace(previous)
+            with self.path.open('a', encoding='utf-8') as handle:
+                handle.write(line)
+        except OSError:
+            # A full or unavailable log directory must not stop detection.
+            pass
 
 
 @dataclass
@@ -21,10 +44,12 @@ class MonitorState:
     clear_count: int = 0
     frames_since_game_set: int = 0
     frame_index: int = 0
-    vs_count: int = 0
-    vs_history: list[bool] = field(default_factory=list)
-    vs_clear_count: int = 0
+    vs_samples: deque[tuple[float, bool, bool]] = field(default_factory=deque)
     vs_latched: bool = False
+    vs_negative_since: float | None = None
+    vs_negative_count: int = 0
+    vs_last_event_at: float = float("-inf")
+
 
 
 def _reset(state: MonitorState) -> None:
@@ -35,6 +60,12 @@ def _reset(state: MonitorState) -> None:
     state.winner_streak_count = 0
     state.clear_count = 0
     state.frames_since_game_set = 0
+
+
+def _diagnostic_record(logger, kind, **fields):
+    if logger is not None:
+        logger.info(json.dumps({'time': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                                'kind': kind, **fields}, ensure_ascii=False))
 
 
 class DetectorService:
@@ -87,94 +118,112 @@ class DetectorService:
         self.on_event(AppEvent(name=name, source="auto_monitor", payload=payload))
 
     def _run(self) -> None:
+        import obsws_python as obs
+        from score_board.AutoScoreDetector.detect_result import decode_data_url, detect_winner_from_image, load_config
+        from .streamcontrol import StreamControlStore
         client = None
+        logger = None
         try:
-            import cv2
-            import obsws_python as obs
-
-            from score_board.AutoScoreDetector.detect_result import (
-                decode_data_url,
-                detect_winner_from_image,
-                load_config,
-                render_debug_image,
-            )
-            from .streamcontrol import StreamControlStore
-
-            del cv2, render_debug_image
-            with self.monitor_config_path.open(encoding="utf-8") as handle:
-                monitor_raw = json.load(handle)
-            monitor = monitor_raw["monitor"]
-            obs_cfg = monitor_raw["obs"]
-            detector_config = load_config(self.detector_dir / "config.json")
-
-            client = obs.ReqClient(
-                host=self.obs_host,
-                port=self.obs_port,
-                password=self.obs_password,
-                timeout=float(obs_cfg.get("timeout_seconds", 3.0)),
-            )
-            self._emit("detector.started", source_name=self.source_name)
-            self.on_log(f"OBS接続: {self.obs_host}:{self.obs_port} / source={self.source_name}")
+            try:
+                log_dir = self.monitor_config_path.parent / 'logs'
+                logger = _BoundedDiagnosticLog(log_dir / 'detector-fix4.log')
+            except OSError:
+                logger = None
+            with self.monitor_config_path.open(encoding='utf-8') as handle:
+                raw = json.load(handle)
+            monitor, obs_cfg = raw['monitor'], raw['obs']
+            config = load_config(self.detector_dir / 'config.json')
+            client = obs.ReqClient(host=self.obs_host, port=self.obs_port, password=self.obs_password,
+                                  timeout=float(obs_cfg.get('timeout_seconds', 3.0)))
+            self._emit('detector.started', source_name=self.source_name)
+            self.on_log(f'OBS接続: {self.obs_host}:{self.obs_port} / source={self.source_name} / v0.5.7 fix4')
+            _diagnostic_record(logger, 'started', width=int(obs_cfg.get('image_width', 1280)),
+                               height=int(obs_cfg.get('image_height', 720)),
+                               poll_interval_ms=monitor.get('poll_interval_ms', 250),
+                               vs_shape_min_score=config.get('vs_shape_min_score'),
+                               vs_shape_min_iou=config.get('vs_shape_min_iou'))
             state = MonitorState()
             store = StreamControlStore(self.streamcontrol_path)
-
+            next_trace = 0.0
+            next_candidate_trace = 0.0
+            previous_start = None
             while not self._stop.is_set():
+                start = time.monotonic()
+                interval = None if previous_start is None else (start - previous_start) * 1000
+                previous_start = start
                 state.frame_index += 1
-                response = client.get_source_screenshot(
-                    self.source_name,
-                    obs_cfg.get("image_format", "jpg"),
-                    int(obs_cfg.get("image_width", 1280)),
-                    int(obs_cfg.get("image_height", 720)),
-                    int(obs_cfg.get("image_compression_quality", 80)),
-                )
+                response = client.get_source_screenshot(self.source_name, obs_cfg.get('image_format', 'jpg'),
+                                                       int(obs_cfg.get('image_width', 1280)),
+                                                       int(obs_cfg.get('image_height', 720)),
+                                                       int(obs_cfg.get('image_compression_quality', 80)))
+                captured = time.monotonic()
                 image = decode_data_url(response.image_data)
-                result = detect_winner_from_image(image, detector_config)
+                result = detect_winner_from_image(image, config)
+                analyzed = time.monotonic()
                 action = self._process(state, result, monitor, store)
                 if action:
                     self.on_log(action)
-                self._stop.wait(float(monitor.get("poll_interval_ms", 250)) / 1000.0)
+                    _diagnostic_record(logger, 'event', message=action, phase=state.phase)
+                metrics = result.scene_metrics
+                candidate = metrics.get('vs_template_score', 0) >= 0.40
+                if analyzed >= next_trace or (candidate and analyzed >= next_candidate_trace):
+                    _diagnostic_record(logger, 'candidate' if candidate else 'sample', capture_ms=round((captured - start) * 1000, 2),
+                                       analysis_ms=round((analyzed - captured) * 1000, 2),
+                                       interval_ms=None if interval is None else round(interval, 2),
+                                       phase=state.phase, is_vs=bool(result.is_vs),
+                                       vs_metrics={k: v for k, v in result.scene_metrics.items() if k.startswith('vs_')})
+                    next_trace = analyzed + 5.0
+                    next_candidate_trace = analyzed + 1.0
+                # Keep the existing resolution and polling interval. Do not add
+                # screenshot requests or speed up polling as a side effect.
+                self._stop.wait(max(0.01, float(monitor.get('poll_interval_ms', 250)) / 1000))
         except Exception as exc:
-            self._emit("detector.error", message=str(exc))
-            self.on_log(f"Detector停止: {exc}")
+            self._emit('detector.error', message=str(exc))
+            self.on_log(f'Detector停止: {exc}')
+            _diagnostic_record(logger, 'error', message=str(exc))
         finally:
             if client is not None:
                 try:
                     client.disconnect()
                 except Exception:
                     pass
-            self.on_log("Detectorを停止しました。")
-            self._emit("detector.stopped")
+            self.on_log('Detectorを停止しました。')
+            self._emit('detector.stopped')
 
     def _process(self, state, result, monitor: dict, store) -> str | None:
-        vs_window_frames = max(2, int(monitor.get("vs_window_frames", 3)))
-        vs_required_frames = min(
-            vs_window_frames,
-            max(2, int(monitor.get("vs_required_frames", 2))),
-        )
-        state.vs_history.append(bool(result.is_vs))
-        del state.vs_history[:-vs_window_frames]
-        state.vs_count = sum(state.vs_history)
-
-        if result.is_vs:
-            state.vs_clear_count = 0
+        now = time.monotonic()
+        window = max(1, int(monitor.get('vs_window_frames', 3)))
+        required = min(window, max(1, int(monitor.get('vs_required_frames', 2))))
+        strong_required = min(window, max(1, int(monitor.get('vs_strong_required_frames', 1))))
+        max_age = max(0.1, float(monitor.get('vs_window_ms', 1200)) / 1000)
+        present = bool(result.is_vs and not result.is_game_set and not result.is_results_screen)
+        strong = present and bool(getattr(result, 'scene_metrics', {}).get('vs_strong', False))
+        state.vs_samples.append((now, present, strong))
+        while state.vs_samples and (len(state.vs_samples) > window or now - state.vs_samples[0][0] > max_age):
+            state.vs_samples.popleft()
+        if present:
+            state.vs_negative_since = None
+            state.vs_negative_count = 0
         else:
-            state.vs_clear_count += 1
-            if state.vs_clear_count >= 2:
+            if state.vs_negative_since is None:
+                state.vs_negative_since = now
+            state.vs_negative_count += 1
+            if (state.vs_negative_count >= max(2, int(monitor.get('vs_rearm_frames', 4)))
+                    and now - state.vs_negative_since >= max(0, float(monitor.get('vs_rearm_ms', 750))) / 1000):
                 state.vs_latched = False
-
-        vs_detected = (
-            len(state.vs_history) >= vs_required_frames
-            and state.vs_count >= vs_required_frames
-            and not state.vs_latched
-        )
-        if vs_detected and state.phase in {"in_match", "awaiting_results"}:
-            was_awaiting_results = state.phase == "awaiting_results"
-            state.vs_latched = True
+        regular_ready = sum(x[1] for x in state.vs_samples) >= required
+        strong_ready = strong and sum(x[2] for x in state.vs_samples) >= strong_required
+        interval_ok = now - state.vs_last_event_at >= max(0, float(monitor.get('vs_min_event_interval_ms', 2000))) / 1000
+        if (present and not state.vs_latched and interval_ok and (strong_ready or regular_ready)
+                and state.phase in {'in_match', 'awaiting_results', 'cooldown'}):
+            previous = state.phase
             _reset(state)
-            self._emit("screen.vs")
-            if was_awaiting_results:
-                return "次のVS画面を検出したため、結果待機を終了して試合中表示へ切り替えます。"
-            return "VS画面を検出しました。試合中表示へ切り替えます。"
+            state.vs_latched = True
+            state.vs_last_event_at = now
+            state.vs_samples.clear()
+            self._emit('screen.vs')
+            level = '高確信度' if strong_ready else f'{required}回確認'
+            return f'VS画面を検出しました（{level} / {previous}）。試合中への切り替え要求を送信しました。'
 
         if state.phase == "in_match":
             if result.is_game_set:

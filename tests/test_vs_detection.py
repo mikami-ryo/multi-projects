@@ -1,86 +1,74 @@
 import unittest
+from pathlib import Path
 
-import cv2
-import numpy as np
-
-from score_board.AutoScoreDetector.detect_result import analyze_vs_scene
-
-
-VS_CONFIG = {
-    "vs_text_roi": [0.32, 0.22, 0.36, 0.60],
-    "vs_text_hsv_ranges": [[[0, 0, 190], [179, 75, 255]]],
-    "vs_text_kernel_size": 1,
-    "vs_text_min_ratio": 0.05,
-    "vs_text_max_ratio": 0.80,
-    "vs_text_min_blob_ratio": 0.015,
-    "vs_text_max_blob_ratio": 0.75,
-    "vs_text_max_shape_density": 0.90,
-    "vs_left_context_roi": [0.02, 0.02, 0.40, 0.96],
-    "vs_right_context_roi": [0.58, 0.02, 0.40, 0.96],
-    "vs_red_hsv_ranges": [
-        [[0, 70, 45], [14, 255, 255]],
-        [[165, 70, 45], [179, 255, 255]],
-    ],
-    "vs_blue_hsv_ranges": [[[88, 55, 40], [138, 255, 255]]],
-    "vs_context_kernel_size": 1,
-    "vs_left_red_min_ratio": 0.10,
-    "vs_right_blue_min_ratio": 0.10,
-    "vs_context_min_dominance": 1.10,
-}
-
-
-def vs_frame(*, colored_context: bool = True, solid_text: bool = False):
-    image = np.zeros((200, 400, 3), dtype=np.uint8)
-    if colored_context:
-        image[:, :200] = (0, 0, 180)
-        image[:, 200:] = (200, 35, 0)
-    else:
-        image[:] = (55, 55, 55)
-    if solid_text:
-        image[44:164, 128:272] = (255, 255, 255)
-    else:
-        cv2.putText(
-            image,
-            "VS",
-            (138, 130),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            2.4,
-            (255, 255, 255),
-            9,
-            cv2.LINE_AA,
-        )
-    return image
+from score_board.AutoScoreDetector import detect_result
 
 
 class VsDetectionTests(unittest.TestCase):
-    def test_separate_v_and_s_contours_are_combined(self):
-        config = dict(VS_CONFIG)
-        config["vs_text_min_blob_ratio"] = 0.09
+    @classmethod
+    def setUpClass(cls):
+        detector_dir = Path(detect_result.__file__).parent
+        cls.config = detect_result.load_config(detector_dir / "config.json")
 
-        detected, metrics, _bounds = analyze_vs_scene(vs_frame(), config)
+    def test_full_detection_and_debug_render_accept_original_assets(self):
+        image = self._glyph_image()
+        result = detect_result.detect_winner_from_image(image, self.config)
 
+        self.assertTrue(result.is_vs)
+        self.assertIn("vs_strong", result.scene_metrics)
+        self.assertEqual(detect_result.render_debug_image(image, result).shape, image.shape)
+
+    def _glyph_image(self, mask=None, color=(255, 255, 255), origin=(44, 40)):
+        if mask is None:
+            mask = detect_result._VS_TEMPLATE
+        patch = detect_result.np.zeros((180, 256, 3), dtype='uint8')
+        x, y = origin
+        h, w = mask.shape
+        patch[y:y + h, x:x + w][mask > 0] = color
+        image = detect_result.np.zeros((720, 1280, 3), dtype='uint8')
+        image[259:475, 499:806] = detect_result.cv2.resize(patch, (307, 216))
+        return image
+
+    def test_vs_on_black_background_is_recognized(self):
+        detected, metrics, _ = detect_result.analyze_vs_scene(self._glyph_image(), self.config)
         self.assertTrue(detected)
-        self.assertGreaterEqual(metrics["vs_text_blob_ratio"], 0.09)
+        self.assertTrue(metrics['vs_strong'])
 
-    def test_vs_requires_red_left_and_blue_right_context(self):
-        detected, metrics, _bounds = analyze_vs_scene(vs_frame(), VS_CONFIG)
+    def test_gray_vs_is_recognized(self):
+        detected, _, _ = detect_result.analyze_vs_scene(self._glyph_image(color=(200, 200, 200)), self.config)
         self.assertTrue(detected)
-        self.assertEqual(metrics["vs_shape_valid"], 1.0)
-        self.assertEqual(metrics["vs_context_valid"], 1.0)
 
-        detected, metrics, _bounds = analyze_vs_scene(
-            vs_frame(colored_context=False), VS_CONFIG
-        )
-        self.assertFalse(detected)
-        self.assertEqual(metrics["vs_shape_valid"], 1.0)
-        self.assertEqual(metrics["vs_context_valid"], 0.0)
+    def test_saturated_red_and_blue_glyphs_are_rejected(self):
+        for color in [(0, 0, 255), (255, 0, 0)]:
+            detected, _, _ = detect_result.analyze_vs_scene(self._glyph_image(color=color), self.config)
+            self.assertFalse(detected)
 
-    def test_solid_white_panel_is_not_accepted_as_vs_letters(self):
-        detected, metrics, _bounds = analyze_vs_scene(
-            vs_frame(solid_text=True), VS_CONFIG
-        )
+    def test_white_rectangle_is_rejected(self):
+        mask = detect_result.np.full((110, 160), 255, dtype='uint8')
+        detected, _, _ = detect_result.analyze_vs_scene(self._glyph_image(mask), self.config)
         self.assertFalse(detected)
-        self.assertEqual(metrics["vs_shape_valid"], 0.0)
+
+    def test_individual_v_and_s_are_rejected(self):
+        for side in ['left', 'right']:
+            mask = detect_result._VS_TEMPLATE.copy()
+            if side == 'left':
+                mask[:, 78:] = 0
+            else:
+                mask[:, :78] = 0
+            self.assertFalse(detect_result.analyze_vs_scene(self._glyph_image(mask), self.config)[0])
+
+    def test_repeated_and_reversed_letters_are_rejected(self):
+        v, s = detect_result._VS_TEMPLATE[:, :78], detect_result._VS_TEMPLATE[:, 78:]
+        for left, right in [(v, v), (s, s), (s, v)]:
+            mask = detect_result.np.zeros((110, 160), dtype='uint8')
+            mask[:, :78] = detect_result.cv2.resize(left, (78, 110))
+            mask[:, 78:] = detect_result.cv2.resize(right, (82, 110))
+            self.assertFalse(detect_result.analyze_vs_scene(self._glyph_image(mask), self.config)[0])
+
+    def test_position_and_scale_variations_are_recognized(self):
+        for scale, origin in [(0.8, (20, 25)), (1.2, (35, 30)), (1.0, (70, 60))]:
+            mask = detect_result.cv2.resize(detect_result._VS_TEMPLATE, (round(160 * scale), round(110 * scale)), interpolation=detect_result.cv2.INTER_NEAREST)
+            self.assertTrue(detect_result.analyze_vs_scene(self._glyph_image(mask, origin=origin), self.config)[0])
 
 
 if __name__ == "__main__":

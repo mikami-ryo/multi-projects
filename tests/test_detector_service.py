@@ -18,9 +18,10 @@ MONITOR = {
 }
 
 
-def result(*, vs=False, game_set=False, results=False, winner="unknown"):
+def result(*, vs=False, strong=False, game_set=False, results=False, winner="unknown"):
     return SimpleNamespace(
         is_vs=vs,
+        scene_metrics={"vs_strong": strong},
         is_game_set=game_set,
         is_results_screen=results,
         winner=winner,
@@ -58,7 +59,21 @@ class DetectorServiceTests(unittest.TestCase):
             message = service._process(state, result(vs=True), MONITOR, store)
 
             self.assertIn("screen.vs", [event.name for event in events])
-            self.assertEqual(message, "VS画面を検出しました。試合中表示へ切り替えます。")
+            self.assertIn("2回確認", message)
+
+    def test_strong_vs_recovers_from_cooldown_without_duplicate_event(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            events = []
+            store = StreamControlStore(root / "streamcontrol.json")
+            service = self.make_service(root, store, events)
+            state = MonitorState(phase="cooldown")
+
+            service._process(state, result(vs=True, strong=True), MONITOR, store)
+            service._process(state, result(vs=True, strong=True), MONITOR, store)
+
+            self.assertEqual(state.phase, "in_match")
+            self.assertEqual([event.name for event in events], ["screen.vs"])
 
     def test_single_vs_after_game_set_does_not_cancel_result_wait(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -103,7 +118,7 @@ class DetectorServiceTests(unittest.TestCase):
 
             self.assertEqual(state.phase, "in_match")
             self.assertIn("screen.vs", [event.name for event in events])
-            self.assertIn("結果待機を終了", message)
+            self.assertIn("awaiting_results", message)
             self.assertEqual(store.read()["pScore1"], "0")
 
 
